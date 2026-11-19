@@ -90,9 +90,8 @@ func (c *Client) pickLdr() *net.TCPAddr {
 		return &net.TCPAddr{Port: p}
 	}
 
-	r1 := rand.New(rand.NewSource(time.Now().UnixNano()))
-	p := r1.Intn(16383) + 49152
-	return &net.TCPAddr{Port: p}
+	// let the kernel choose a free ephemeral port.
+	return nil
 }
 
 type message struct {
