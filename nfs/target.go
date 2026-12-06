@@ -3,6 +3,7 @@
 package nfs
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -651,6 +652,7 @@ func (v *Target) readDirPlus(fh []byte) ([]*EntryPlus, error) {
 			return nil, err
 		}
 
+		before := len(entries)
 		for {
 			var item DirListPlus3
 			if err = xdr.Read(res, &item); err != nil {
@@ -670,6 +672,11 @@ func (v *Target) readDirPlus(fh []byte) ([]*EntryPlus, error) {
 		if err = xdr.Read(res, &eof); err != nil {
 			util.Errorf("readdir failed to determine presence of more data to read, aborting")
 			return nil, err
+		}
+
+		if !eof && len(entries) == before {
+			// Asking again from the same cookie would get the same reply.
+			return nil, fmt.Errorf("readdir(%x): server returned no entries and no EOF", fh)
 		}
 
 		util.Debugf("No EOF for dirents so calling back for more")

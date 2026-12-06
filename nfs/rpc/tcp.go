@@ -5,6 +5,7 @@ package rpc
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -16,20 +17,47 @@ type tcpTransport struct {
 	timeout time.Duration
 }
 
+// MaxRecordSize bounds the bytes of one RPC reply record, summed over its
+// fragments. A reply that claims more is refused and the connection is reset.
+// It leaves room for a full READ of MaxReadSize bytes plus its headers.
+var MaxRecordSize = MaxReadSize + 64<<10
+
+// MaxReadSize is the most data a client asks for in one READ, whatever the
+// server advertises, so that its reply fits in MaxRecordSize.
+const MaxReadSize = 16 << 20
+
+var errRecordTooLarge = errors.New("rpc: reply record exceeds MaxRecordSize")
+
 // Get the response from the conn, buffer the contents, and return a reader to
 // it.
+//
+// The record may arrive in several fragments (RFC 5531 section 11). The buffer
+// grows as data is received: the length a record marker claims is never
+// allocated up front, so a server that declares a large fragment and then
+// stalls costs only what it sent.
 func (t *tcpTransport) recv() (io.ReadSeeker, error) {
-	var hdr uint32
-	if err := binary.Read(t.r, binary.BigEndian, &hdr); err != nil {
-		return nil, err
-	}
+	var buf bytes.Buffer
+	for {
+		var hdr uint32
+		if err := binary.Read(t.r, binary.BigEndian, &hdr); err != nil {
+			return nil, err
+		}
 
-	buf := make([]byte, hdr&0x7fffffff)
-	if _, err := io.ReadFull(t.r, buf); err != nil {
-		return nil, err
+		size := int64(hdr & 0x7fffffff)
+		if int64(buf.Len())+size > int64(MaxRecordSize) {
+			return nil, errRecordTooLarge
+		}
+		n, err := buf.ReadFrom(io.LimitReader(t.r, size))
+		if err != nil {
+			return nil, err
+		}
+		if n != size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if hdr&0x80000000 != 0 {
+			return bytes.NewReader(buf.Bytes()), nil
+		}
 	}
-
-	return bytes.NewReader(buf), nil
 }
 
 func (t *tcpTransport) Write(buf []byte) (int, error) {

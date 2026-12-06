@@ -4,6 +4,7 @@ package nfs
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 
@@ -99,7 +100,10 @@ func (f *File) readAt(p []byte, off int64) (n int, err error) {
 		}
 	}
 
-	readSize := min(f.fsinfo.RTMax, uint32(len(p)))
+	readSize := min(f.fsinfo.RTMax, rpc.MaxReadSize)
+	if uint64(len(p)) < uint64(readSize) {
+		readSize = uint32(len(p))
+	}
 	util.Debugf("read(%x) len=%d offset=%d", f.fh, readSize, off)
 
 	r, err := f.call(&ReadArgs{
@@ -126,7 +130,10 @@ func (f *File) readAt(p []byte, off int64) (n int, err error) {
 		return 0, err
 	}
 
-	n, err = r.Read(p[:readres.Data.Length])
+	if readres.Data.Length > readSize {
+		return 0, fmt.Errorf("read(%x): server returned %d bytes, more than the %d requested", f.fh, readres.Data.Length, readSize)
+	}
+	n, err = io.ReadFull(r, p[:readres.Data.Length])
 	if err != nil {
 		return n, err
 	}
@@ -190,8 +197,14 @@ func (f *File) Write(p []byte) (int, error) {
 			return int(written), err
 		}
 
+		if writeres.Count > writeSize {
+			return int(written), fmt.Errorf("write(%x): server reported writing %d bytes, more than the %d sent", f.fh, writeres.Count, writeSize)
+		}
+		if writeres.Count == 0 {
+			return int(written), io.ErrShortWrite
+		}
 		if writeres.Count != writeSize {
-			util.Debugf("write(%x) did not write full data payload: sent: %d, written: %d", writeSize, writeres.Count)
+			util.Debugf("write(%x) did not write full data payload: sent: %d, written: %d", f.fh, writeSize, writeres.Count)
 		}
 
 		f.curr += uint64(writeres.Count)

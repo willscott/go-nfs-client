@@ -136,7 +136,12 @@ func (c *Client) receive() {
 		r, ok := c.replies[xid]
 		c.Unlock()
 		if ok {
-			r <- res
+			// The channel is buffered and gets at most one reply, so this
+			// never blocks, even if the caller has already given up.
+			select {
+			case r <- res:
+			default:
+			}
 		} else {
 			util.Errorf("received unexpected response with xid: %x", xid)
 		}
@@ -170,8 +175,13 @@ func (c *Client) disconnect() {
 		c.tcpTransport.Close()
 		c.tcpTransport = nil
 	}
-	for _, r := range c.replies {
-		close(r)
+	// Wake every waiting caller with a nil reply so it retries.
+	for x, r := range c.replies {
+		select {
+		case r <- nil:
+		default:
+		}
+		delete(c.replies, x)
 	}
 }
 
@@ -211,7 +221,7 @@ retry:
 		c.disconnect()
 		goto retry
 	}
-	reply := make(chan io.ReadSeeker)
+	reply := make(chan io.ReadSeeker, 1)
 	c.replies[msg.Xid] = reply
 	c.Unlock()
 
@@ -245,23 +255,18 @@ retry:
 	switch status {
 	case MsgAccepted:
 
-		// padding
-		_, err = xdr.ReadUint32(res)
-		if err != nil {
-			panic(err.Error())
+		// verifier: flavor, then opaque body
+		if _, err = xdr.ReadUint32(res); err != nil {
+			return nil, err
+		}
+		if _, err = xdr.ReadOpaque(res); err != nil {
+			return nil, err
 		}
 
-		opaque_len, err := xdr.ReadUint32(res)
+		acceptStatus, err := xdr.ReadUint32(res)
 		if err != nil {
-			panic(err.Error())
+			return nil, err
 		}
-
-		_, err = res.Seek(int64(opaque_len), io.SeekCurrent)
-		if err != nil {
-			panic(err.Error())
-		}
-
-		acceptStatus, _ := xdr.ReadUint32(res)
 
 		switch acceptStatus {
 		case Success:
@@ -288,17 +293,16 @@ retry:
 		}
 
 	case MsgDenied:
-		rejectStatus, _ := xdr.ReadUint32(res)
-		switch rejectStatus {
-		case RpcMismatch:
-
-		default:
-			return nil, fmt.Errorf("rejectedStatus was not valid: %d", rejectStatus)
+		rejectStatus, err := xdr.ReadUint32(res)
+		if err != nil {
+			return nil, err
 		}
+		if rejectStatus == RpcMismatch {
+			return nil, errors.New("rpc: RPC_MISMATCH - server does not support RPC version 2")
+		}
+		return nil, fmt.Errorf("rpc: call rejected with status %d", rejectStatus)
 
 	default:
-		return nil, fmt.Errorf("rejectedStatus was not valid: %d", status)
+		return nil, fmt.Errorf("rpc: reply status was not valid: %d", status)
 	}
-
-	panic("unreachable")
 }
