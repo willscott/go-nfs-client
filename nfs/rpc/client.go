@@ -5,6 +5,7 @@ package rpc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -54,7 +55,8 @@ type Client struct {
 	addr       string
 	privileged bool
 
-	closed  bool
+	ctx     context.Context
+	cancel  context.CancelFunc
 	replies map[uint32]chan io.ReadSeeker
 }
 
@@ -67,14 +69,32 @@ func isAddrInUse(err error) bool {
 	return false
 }
 
+// DialTCP connects to an RPC server over TCP.
 func DialTCP(network string, addr string, privileged bool) (*Client, error) {
+	return DialTCPContext(context.Background(), network, addr, privileged)
+}
+
+// DialTCPContext uses dialCtx for the initial connection. After a successful
+// dial, Close cancels pending calls and any subsequent reconnect attempts.
+func DialTCPContext(dialCtx context.Context, network, addr string, privileged bool) (*Client, error) {
+	switch network {
+	case "":
+		network = "tcp"
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return nil, net.UnknownNetworkError(network)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{
+		ctx:        ctx,
+		cancel:     cancel,
 		network:    network,
 		addr:       addr,
 		privileged: privileged,
 		replies:    make(map[uint32]chan io.ReadSeeker),
 	}
-	if t, err := c.connect(); err != nil {
+	if t, err := c.connect(dialCtx); err != nil {
+		cancel()
 		return nil, err
 	} else {
 		c.tcpTransport = t
@@ -101,22 +121,24 @@ type message struct {
 }
 
 func (c *Client) receive() {
-	for {
+	for c.ctx.Err() == nil {
 		c.Lock()
-		if c.closed {
-			c.Unlock()
-			break
-		}
 		t := c.tcpTransport
 		c.Unlock()
 		if t == nil {
 			var err error
-			t, err = c.connect()
+			t, err = c.connect(c.ctx)
 			if err != nil {
-				time.Sleep(time.Millisecond * 100)
+				c.waitForRetry()
 				continue
 			}
 			c.Lock()
+			// Close may have run while the dial was in progress.
+			if c.ctx.Err() != nil {
+				c.Unlock()
+				_ = t.Close()
+				return
+			}
 			c.tcpTransport = t
 			c.Unlock()
 		}
@@ -148,15 +170,16 @@ func (c *Client) receive() {
 	}
 }
 
-func (c *Client) connect() (*tcpTransport, error) {
-	a, err := net.ResolveTCPAddr(c.network, c.addr)
-	if err != nil {
-		return nil, err
+func (c *Client) connect(ctx context.Context) (*tcpTransport, error) {
+	var dialer net.Dialer
+	if c.privileged {
+		dialer.LocalAddr = c.pickLdr()
 	}
-	conn, err := net.DialTCP(a.Network(), c.pickLdr(), a)
+	conn, err := dialer.DialContext(ctx, c.network, c.addr)
 	for err != nil && isAddrInUse(err) && c.privileged {
 		// bind error, pick a new port
-		conn, err = net.DialTCP(a.Network(), c.pickLdr(), a)
+		dialer.LocalAddr = c.pickLdr()
+		conn, err = dialer.DialContext(ctx, c.network, c.addr)
 	}
 	if err != nil {
 		return nil, err
@@ -171,8 +194,14 @@ func (c *Client) connect() (*tcpTransport, error) {
 func (c *Client) disconnect() {
 	c.Lock()
 	defer c.Unlock()
+	c.disconnectLocked()
+}
+
+func (c *Client) disconnectLocked() {
 	if c.tcpTransport != nil {
-		c.tcpTransport.Close()
+		if err := c.tcpTransport.Close(); err != nil {
+			util.Debugf("nfs rpc: closing connection: %v", err)
+		}
 		c.tcpTransport = nil
 	}
 	// Wake every waiting caller with a nil reply so it retries.
@@ -185,11 +214,57 @@ func (c *Client) disconnect() {
 	}
 }
 
+// Done is closed when the client shuts down, not on transient network failures.
+func (c *Client) Done() <-chan struct{} {
+	return c.ctx.Done()
+}
+
+// Close stops reconnection and interrupts outstanding calls.
 func (c *Client) Close() {
-	c.Lock()
-	c.closed = true
-	c.Unlock()
+	if c.cancel != nil {
+		c.cancel()
+	}
 	c.disconnect()
+}
+
+func (c *Client) waitForRetry() {
+	select {
+	case <-c.Done():
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func (c *Client) exchange(id uint32, data []byte) io.ReadSeeker {
+	c.Lock()
+	t := c.tcpTransport
+	if t == nil {
+		c.Unlock()
+		c.waitForRetry()
+		return nil
+	}
+	reply := make(chan io.ReadSeeker, 1)
+	c.replies[id] = reply
+	c.Unlock()
+
+	// Each RPC record is one Conn.Write. Close must be able to interrupt it.
+	if _, err := t.Write(data); err != nil {
+		c.Lock()
+		if c.tcpTransport == t {
+			c.disconnectLocked()
+		}
+		c.Unlock()
+		return nil
+	}
+	var res io.ReadSeeker
+	select {
+	case res = <-reply:
+	case <-c.Done():
+	case <-time.After(DefaultReadTimeout):
+	}
+	c.Lock()
+	delete(c.replies, id)
+	c.Unlock()
+	return res
 }
 
 func (c *Client) Call(call interface{}) (io.ReadSeeker, error) {
@@ -205,36 +280,15 @@ func (c *Client) Call(call interface{}) (io.ReadSeeker, error) {
 	retries := 0
 	garbage := false
 retry:
+	if c.ctx.Err() != nil {
+		return nil, net.ErrClosed
+	}
 	retries++
 	if retries > 100 {
 		return nil, errors.New("disconnected")
 	}
 
-	c.Lock()
-	if c.tcpTransport == nil {
-		c.Unlock()
-		time.Sleep(time.Millisecond * 100)
-		goto retry
-	}
-	if _, err := c.Write(w.Bytes()); err != nil {
-		c.Unlock()
-		c.disconnect()
-		goto retry
-	}
-	reply := make(chan io.ReadSeeker, 1)
-	c.replies[msg.Xid] = reply
-	c.Unlock()
-
-	var res io.ReadSeeker
-	select {
-	case res = <-reply:
-	case <-time.After(DefaultReadTimeout):
-	}
-
-	c.Lock()
-	delete(c.replies, msg.Xid)
-	c.Unlock()
-
+	res := c.exchange(msg.Xid, w.Bytes())
 	if res == nil {
 		goto retry
 	}
